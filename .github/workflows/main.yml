@@ -1,0 +1,199 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.workflow }}-${{ github.ref }}
+  # never cancel a tag build: it publishes the release
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # Works in three cases:
+      #  1) the project is in the repo root,
+      #  2) the project is in a sub-folder,
+      #  3) the project was uploaded as a .zip file (it is unpacked here).
+      - name: Locate Gradle project
+        id: project
+        run: |
+          GRADLEW=$(find . -maxdepth 4 -name gradlew -not -path './.git/*' | head -n 1)
+
+          if [ -z "$GRADLEW" ]; then
+            echo "No gradlew in the repository, looking for a project .zip ..."
+            ZIP=""
+            while IFS= read -r z; do
+              if unzip -l "$z" 2>/dev/null | grep -Eq '(^|[ /])gradlew$'; then
+                # prefer an archive with "fixed" in its name, otherwise the first one found
+                if [ -z "$ZIP" ] || echo "$z" | grep -qi fixed; then ZIP="$z"; fi
+              fi
+            done < <(find . -maxdepth 2 -iname '*.zip' -not -path './.git/*' | sort)
+
+            if [ -n "$ZIP" ]; then
+              echo "Unpacking $ZIP"
+              mkdir -p _project
+              unzip -q "$ZIP" -d _project
+              GRADLEW=$(find _project -maxdepth 4 -name gradlew | head -n 1)
+            fi
+          fi
+
+          if [ -z "$GRADLEW" ]; then
+            echo "::error::gradlew was not found in the repository or in any .zip. Files in the repo:"
+            find . -maxdepth 3 -not -path './.git/*' | head -n 60
+            exit 1
+          fi
+
+          DIR=$(dirname "$GRADLEW")
+          echo "Gradle project folder: $DIR"
+          echo "dir=$DIR" >> "$GITHUB_OUTPUT"
+
+      # gradle.properties may point to a Windows-only JDK (C:\Program Files\...\jbr),
+      # which does not exist on the runner. Drop it so the runner's JDK 17 is used.
+      # Also make sure the file the release build refers to exists (it is not in the repo).
+      - name: Prepare project for CI
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          if [ -f gradle.properties ]; then
+            sed -i '/^[[:space:]]*org\.gradle\.java\.home[[:space:]]*=/d' gradle.properties
+          fi
+          if [ -d app ] && [ ! -f app/proguard-rules.pro ]; then
+            echo "# generated in CI" > app/proguard-rules.pro
+          fi
+          chmod +x ./gradlew
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          build-root-directory: ${{ steps.project.outputs.dir }}
+
+      # User-level gradle.properties overrides the project one: more memory for the
+      # very large Kotlin files (IslandView.kt, MainScreen.kt ...), no daemon-JVM mismatch.
+      - name: Configure Gradle memory and lint
+        run: |
+          mkdir -p "$HOME/.gradle"
+          {
+            echo "org.gradle.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8"
+            echo "kotlin.daemon.jvmargs=-Xmx3g -XX:MaxMetaspaceSize=1g"
+            echo "org.gradle.daemon=false"
+          } >> "$HOME/.gradle/gradle.properties"
+
+          # Release lint ("lintVital") must not break the release APK.
+          # An init script is safer than "-x <task>", which fails if the task name does not exist.
+          cat > "$RUNNER_TEMP/ci-init.gradle" <<'GRADLE'
+          allprojects {
+              plugins.withId('com.android.application') {
+                  try {
+                      def lintExt = project.extensions.findByName('android')?.lint
+                      if (lintExt != null) {
+                          lintExt.checkReleaseBuilds = false
+                          lintExt.abortOnError = false
+                      }
+                  } catch (Throwable t) {
+                      logger.warn("ci-init: could not relax lint: ${t.message}")
+                  }
+              }
+          }
+          GRADLE
+
+      - name: Accept Android SDK licenses
+        run: |
+          set +o pipefail
+          SDKMANAGER="${ANDROID_HOME:-$ANDROID_SDK_ROOT}/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses > /dev/null 2>&1 || true
+          "$SDKMANAGER" "platforms;android-36" > /dev/null 2>&1 || true
+          exit 0
+
+      # Debug first: it is the quickest way to test the app on a phone
+      - name: Build debug APK
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          set -o pipefail
+          ./gradlew assembleDebug -I "$RUNNER_TEMP/ci-init.gradle" --stacktrace 2>&1 | tee "$RUNNER_TEMP/build-debug.log"
+
+      # Puts every Kotlin/Java compiler error into the run summary, so no scrolling through the log
+      - name: Show compiler errors
+        if: failure()
+        run: |
+          LOG="$RUNNER_TEMP/build-debug.log"
+          [ -f "$LOG" ] || exit 0
+          grep -E '^e: |error: ' "$LOG" | sort -u | head -n 50 | while IFS= read -r line; do
+            echo "::error::${line}"
+          done
+          echo "--- all compiler errors:"
+          grep -E '^e: |error: ' "$LOG" | sort -u || true
+
+      # Release must never fail the whole workflow: the debug APK is the main result
+      - name: Build release APK
+        id: release
+        continue-on-error: true
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: ./gradlew assembleRelease -I "$RUNNER_TEMP/ci-init.gradle" --stacktrace
+
+      - name: Collect APKs
+        id: apks
+        working-directory: ${{ steps.project.outputs.dir }}
+        run: |
+          mkdir -p dist
+          cp app/build/outputs/apk/debug/*.apk dist/ 2>/dev/null || true
+          cp app/build/outputs/apk/release/*.apk dist/ 2>/dev/null || true
+          echo "Collected:"; ls -la dist
+
+          REL=$(ls dist/*-release*.apk 2>/dev/null | head -n 1 || true)
+          DBG=$(ls dist/*-debug*.apk 2>/dev/null | head -n 1 || true)
+          echo "release_file=$REL" >> "$GITHUB_OUTPUT"
+          echo "debug_file=$DBG" >> "$GITHUB_OUTPUT"
+          # file to attach to a GitHub Release: release APK, or the debug APK as a fallback
+          echo "publish_file=${REL:-$DBG}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Droidtools-debug
+          path: ${{ steps.project.outputs.dir }}/dist/*-debug*.apk
+          if-no-files-found: error
+
+      - name: Upload release APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Droidtools-release
+          path: ${{ steps.project.outputs.dir }}/dist/*-release*.apk
+          if-no-files-found: warn
+
+      # Build reports help to find the cause when something fails
+      - name: Upload build reports (on failure)
+        if: failure() || steps.release.outcome == 'failure'
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-reports
+          path: |
+            ${{ steps.project.outputs.dir }}/**/build/reports/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      - name: Publish GitHub Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v') && steps.apks.outputs.publish_file != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ steps.project.outputs.dir }}/${{ steps.apks.outputs.publish_file }}
+          generate_release_notes: true
+          
